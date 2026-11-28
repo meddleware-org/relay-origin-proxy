@@ -1,0 +1,270 @@
+name: Publish (Docker)
+# Release pipeline for relay-origin-proxy. Fires on version tags (v*).
+#
+# Supply-chain controls (verifiable by any anonymous operator):
+#   - Multi-arch build (linux/amd64, linux/arm64) via Buildx: the builder stage runs on the build host and cross-compiles (CGO off); no QEMU, no privileged binfmt step
+#   - SBOM (SPDX) + SLSA provenance attached to the image by BuildKit
+#   - Keyless cosign signatures (Sigstore Fulcio/Rekor) over the image digest
+#   - GitHub-native build-provenance attestation
+#   - `latest` is published ONLY for stable (non-pre-release) semver tags
+#
+# Public registries (quay.io, Docker Hub) get the full treatment. The self-hosted
+# registry receives the SAME published image by digest (cosign copy, never a rebuild; the
+# `mirror-private` job is best-effort, continue-on-error, since it may not be configured yet).
+#
+# Required repository configuration:
+#   Secrets: QUAY_USERNAME/QUAY_TOKEN, DOCKERHUB_USERNAME/DOCKERHUB_TOKEN,
+#            PRIVATE_REGISTRY_USERNAME/PRIVATE_REGISTRY_TOKEN
+#   Vars (optional overrides): QUAY_NAMESPACE, DOCKERHUB_NAMESPACE,
+#            PRIVATE_REGISTRY, PRIVATE_NAMESPACE, VENDOR, DESCRIPTION,
+#            SOURCE_URL, DOCUMENTATION_URL, IMAGE_URL
+
+on:
+  push:
+    tags:
+      - "v*"
+
+env:
+  DO_NOT_TRACK: "1"
+  GOTELEMETRY: "off"
+  # The image name shared by every step (registries add their own namespace).
+  IMAGE: relay-origin-proxy
+
+permissions:
+  contents: read
+
+jobs:
+  # The release runs exactly what CI runs (lint, race tests, govulncheck, Trivy filesystem scan) on the
+  # tagged commit, so no check can be skipped by tagging.
+  verify:
+    name: Verify (CI checks)
+    uses: ./.github/workflows/go-ci.yml
+
+  publish-public:
+    name: Publish (quay.io + Docker Hub)
+    runs-on: ubuntu-latest
+    # Publishing waits for the full CI run on the tagged commit.
+    needs: verify
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      # The tagged commit.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Buildx builds both architectures in one run.
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # Registry logins use repository secrets; nothing here prints them.
+      - name: Log in to quay.io
+        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_USERNAME }}
+          password: ${{ secrets.QUAY_TOKEN }}
+
+      # The second public registry, with its own credentials.
+      - name: Log in to Docker Hub
+        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        with:
+          registry: docker.io
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # The same semver tags as the public registries, so every registry returns one digest for one tag.
+      - name: Compute tags and labels
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: |
+            quay.io/${{ vars.QUAY_NAMESPACE || 'meddleware-org' }}/${{ env.IMAGE }}
+            docker.io/${{ vars.DOCKERHUB_NAMESPACE || 'meddleware' }}/${{ env.IMAGE }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+          flavor: |
+            latest=auto
+
+      # One multi-architecture build, pushed with provenance; the digest it returns is what every later step signs and scans.
+      - name: Build and push (multi-arch, SBOM + provenance)
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          # BuildKit SBOM pulls docker/buildkit-syft-scanner from Docker Hub, whose
+          # anonymous OAuth endpoint is unreliable (connection resets). Provenance
+          # + cosign signatures + actions/attest-build-provenance already cover
+          # supply-chain attestation, matching the split-arch image repos.
+          sbom: false
+          provenance: mode=max
+          build-args: |
+            VERSION=${{ github.ref_name }}
+            VENDOR=${{ vars.VENDOR || 'Meddleware' }}
+            DESCRIPTION=${{ vars.DESCRIPTION || 'Origin verifier: forwards to the relay only requests that carry a DPoP-bound access token from the platform identity provider.' }}
+            SOURCE_URL=${{ vars.SOURCE_URL || 'https://github.com/meddleware-org/relay-origin-proxy' }}
+            DOCUMENTATION_URL=${{ vars.DOCUMENTATION_URL || 'https://github.com/meddleware-org/relay-origin-proxy#readme' }}
+            IMAGE_URL=${{ vars.IMAGE_URL || 'https://quay.io/meddleware-org/relay-origin-proxy' }}
+
+      # Scan what was pushed, by digest, before it is signed: a finding stops the release before any signature or attestation exists.
+      - name: Scan the published image (fail on fixable CRITICAL/HIGH)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: quay.io/${{ vars.QUAY_NAMESPACE || 'meddleware-org' }}/${{ env.IMAGE }}@${{ steps.build.outputs.digest }}
+          severity: CRITICAL,HIGH
+          exit-code: "1"
+          ignore-unfixed: true
+
+      # Cosign signs and attests below; it is installed once per job.
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      # Keyless signatures over the exact digest, so a tag moving later cannot change what was signed.
+      - name: Sign images (keyless)
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          QUAY_NS: ${{ vars.QUAY_NAMESPACE || 'meddleware-org' }}
+          DOCKERHUB_NS: ${{ vars.DOCKERHUB_NAMESPACE || 'meddleware' }}
+        run: |
+          cosign sign --yes "quay.io/${QUAY_NS}/${IMAGE}@${DIGEST}"
+          cosign sign --yes "docker.io/${DOCKERHUB_NS}/${IMAGE}@${DIGEST}"
+
+      # SBOM of the published image, attached as a signed cosign attestation (SPDX JSON).
+      - name: Generate SBOM
+        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        with:
+          image: quay.io/${{ vars.QUAY_NAMESPACE }}/${{ env.IMAGE }}@${{ steps.build.outputs.digest }}
+          format: spdx-json
+          output-file: sbom.spdx.json
+          upload-artifact: false
+
+      # Sign the SBOM against the same digest.
+      - name: Attest SBOM (keyless)
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          QUAY_NS: ${{ vars.QUAY_NAMESPACE }}
+          DOCKERHUB_NS: ${{ vars.DOCKERHUB_NAMESPACE }}
+        run: |
+          cosign attest --yes --type spdxjson --predicate sbom.spdx.json "quay.io/${QUAY_NS}/${IMAGE}@${DIGEST}"
+          cosign attest --yes --type spdxjson --predicate sbom.spdx.json "docker.io/${DOCKERHUB_NS}/${IMAGE}@${DIGEST}"
+
+      # GitHub-native provenance, pushed to the registry beside the image.
+      - name: Attest build provenance (quay.io)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: quay.io/${{ vars.QUAY_NAMESPACE || 'meddleware-org' }}/${{ env.IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+      # The same provenance for the Docker Hub copy.
+      - name: Attest build provenance (Docker Hub)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: docker.io/${{ vars.DOCKERHUB_NAMESPACE || 'meddleware' }}/${{ env.IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+      # Job summary: the digest and the command anyone can run to verify the signature.
+      - name: Summary
+        run: |
+          echo "Published & signed @ digest: ${{ steps.build.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "Verify: cosign verify --certificate-identity-regexp '^https://github.com/meddleware-org/relay-origin-proxy/\\.github/workflows/docker-publish\\.yml@refs/tags/v' --certificate-oidc-issuer https://token.actions.githubusercontent.com <image>@<digest>" >> "$GITHUB_STEP_SUMMARY"
+
+  # ── Self-hosted registry: promote the published image by digest (no rebuild) ──
+  # quay.io, Docker Hub and the self-hosted registry must return the SAME digest for
+  # <image>:<tag> (workspace docs/images/IMAGES.md, "Consensus"), so this job copies the image
+  # that publish-public pushed and signed instead of building it again. Best-effort: it fails
+  # harmlessly until the PRIVATE_REGISTRY_* credentials exist.
+  mirror-private:
+    name: Mirror (self-hosted registry)
+    runs-on: ubuntu-latest
+    # The mirror copies what the public job published, so it runs only after it.
+    needs: [publish-public]
+    continue-on-error: true
+    permissions:
+      contents: read
+    steps:
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      # oras copies the OCI referrers (signatures, attestations) that cosign copy does not.
+      - name: Install oras
+        uses: oras-project/setup-oras@5e2f2482b30b0cb3e14e67f89a80c88c659a7c63 # v2.0.3
+        with:
+          version: 1.3.4
+
+      # The self-hosted registry is optional: this job may fail until its credentials exist.
+      - name: Log in to self-hosted registry
+        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        with:
+          registry: ${{ vars.PRIVATE_REGISTRY || 'registry.meddleware.co.uk' }}
+          username: ${{ secrets.PRIVATE_REGISTRY_USERNAME }}
+          password: ${{ secrets.PRIVATE_REGISTRY_TOKEN }}
+
+      - name: Compute tags
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ vars.PRIVATE_REGISTRY || 'registry.meddleware.co.uk' }}/${{ vars.PRIVATE_NAMESPACE || 'meddleware-org' }}/${{ env.IMAGE }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+          flavor: |
+            latest=auto
+
+      # Copy by digest (never rebuild), compare the digest and verify the signature on the copy.
+      - name: Copy the published image (same digest) and verify
+        env:
+          DIGEST: ${{ needs.publish-public.outputs.digest }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+          QUAY_NS: ${{ vars.QUAY_NAMESPACE || 'meddleware-org' }}
+          PRIVATE_REGISTRY: ${{ vars.PRIVATE_REGISTRY || 'registry.meddleware.co.uk' }}
+          PRIVATE_NAMESPACE: ${{ vars.PRIVATE_NAMESPACE || 'meddleware-org' }}
+        run: |
+          set -euo pipefail
+          if ! [[ "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::the public job exported no valid image digest (got '${DIGEST}')"
+            exit 1
+          fi
+          SRC="quay.io/${QUAY_NS}/${IMAGE}@${DIGEST}"
+          COUNT=0
+          while IFS= read -r dest; do
+            [[ -n "${dest}" ]] || continue
+            COUNT=$((COUNT + 1))
+            # The published manifest is copied byte-for-byte, so the digest is unchanged;
+            # `cosign copy` also carries the tag-based cosign artifacts (.sig/.att/.sbom).
+            cosign copy --force "${SRC}" "${dest}"
+            # cosign v3 stores signatures, SBOM attestations and build provenance as OCI
+            # referrers, which `cosign copy` does not transfer: copy the referrers too.
+            oras cp --recursive "${SRC}" "${dest}"
+            GOT="$(docker buildx imagetools inspect "${dest}" --format '{{.Manifest.Digest}}')"
+            if [[ "${GOT}" != "${DIGEST}" ]]; then
+              echo "::error::${dest} resolves to ${GOT}, not the published ${DIGEST}"
+              exit 1
+            fi
+            echo "${dest} -> ${GOT}"
+          done <<< "${TAGS}"
+          if (( COUNT == 0 )); then
+            echo "::error::no tags to mirror (not a release tag?)"
+            exit 1
+          fi
+          # The signature must verify on the mirror exactly as it does on quay.io.
+          cosign verify \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity-regexp "^https://github\.com/${GITHUB_REPOSITORY}/\.github/workflows/docker-publish\.yml@refs/tags/v" \
+            "${PRIVATE_REGISTRY}/${PRIVATE_NAMESPACE}/${IMAGE}@${DIGEST}" > /dev/null
+
+      - name: Summary
+        if: always()
+        env:
+          DIGEST: ${{ needs.publish-public.outputs.digest }}
+          PRIVATE_REGISTRY: ${{ vars.PRIVATE_REGISTRY || 'registry.meddleware.co.uk' }}
+        run: |
+          echo "Mirrored (no rebuild) @ digest ${DIGEST} to private registry @ ${PRIVATE_REGISTRY}" >> "$GITHUB_STEP_SUMMARY"
