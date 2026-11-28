@@ -95,7 +95,7 @@ func Load(getenv func(string) string) (Config, error) {
 // checkURL requires an absolute URL with a host, no query or fragment, and https unless plain http is allowed. The message names the setting, never the value.
 func checkURL(name, v string, allowHTTP bool) error {
 	u, err := url.Parse(v)
-	if err != nil || u.Host == "" || u.RawQuery != "" || u.Fragment != "" || (u.Scheme != "https" && !(allowHTTP && u.Scheme == "http")) {
+	if err != nil || u.Host == "" || u.RawQuery != "" || u.Fragment != "" || (u.Scheme != "https" && (!allowHTTP || u.Scheme != "http")) {
 		return fmt.Errorf("%s must be an https URL with a host (http only with ALLOW_INSECURE=1)", name)
 	}
 	return nil

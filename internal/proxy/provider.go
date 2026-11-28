@@ -60,7 +60,7 @@ func NewProvider(issuer, internalBase string, insecure bool, base http.RoundTrip
 	if base == nil {
 		base = http.DefaultTransport
 	}
-	var rt http.RoundTripper = base
+	rt := base
 	if internalBase != "" {
 		to, err := url.Parse(internalBase)
 		if err != nil {
