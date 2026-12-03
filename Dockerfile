@@ -72,9 +72,7 @@ COPY --from=builder /out/doc/ /usr/share/doc/relay-origin-proxy/
 # Non-root nobody: the binary needs no filesystem writes and no privileges.
 USER 65534:65534
 
-EXPOSE 8181
-
-ENV PORT=8181
+EXPOSE 8080
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
     CMD ["/origin-proxy", "-healthcheck"]

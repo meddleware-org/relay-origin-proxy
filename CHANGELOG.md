@@ -4,6 +4,8 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 
 ## [Unreleased]
 
+- The image advertises the port the server really listens on (`EXPOSE 8080`; the stale `PORT=8181` is gone) and `.env.example` names the relay's real port (57391). Comments and file headers on the handler, the provider and the tests.
+
 ## [0.0.3] - 2026-12-03
 
 - Fix: access tokens signed with RS256 are accepted. The verifier had narrowed the algorithms to ES256 and EdDSA, but the live provider signs access tokens with RS256 (RFC 9068's default), so every token would have been refused. It now uses the identity contract's list (ES256, EdDSA, RS256 of at least 2048 bits); the key set still ties each key to its own algorithm, and new tests cover an RS256 token and three confusion cases. Found by probing the live provider's first real token for the `relay-worker` client.

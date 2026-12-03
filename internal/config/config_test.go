@@ -1,3 +1,4 @@
+// Tests of the configuration rules: what is required, what is refused and what the defaults are.
 package config
 
 import "testing"

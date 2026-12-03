@@ -1,3 +1,5 @@
+// Tests of the origin verifier's handler: a fake identity provider, a stand-in relay and the verifier itself, so every check runs for real (signatures,
+// bindings, replay) and nothing is mocked. The refusals are one table; each case must also leave the relay uncalled.
 package proxy
 
 import (

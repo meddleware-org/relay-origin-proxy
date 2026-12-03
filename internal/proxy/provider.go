@@ -1,3 +1,5 @@
+// Provider code: the verifier's connection to the identity provider (discovery document and signing keys), kept apart from the request handling so it can be
+// tested with a fake provider and so a failing provider is told apart from a failing caller.
 package proxy
 
 import (
