@@ -9,7 +9,7 @@ Part of [Meddleware](https://meddleware.co.uk): open tools you can use, take eve
 | Check | Standard | Refusal |
 | --- | --- | --- |
 | exactly one `Authorization: DPoP <token>` and one `DPoP: <proof>` header | RFC 9449 | 401 |
-| the token is an `at+jwt` signed by the provider (ES256 or EdDSA, pinned), issuer, audience, at most 5 minutes of life, not expired | RFC 9068 | 401 |
+| the token is an `at+jwt` signed by the provider (the identity contract's algorithms: ES256, EdDSA, or RS256 of at least 2048 bits, which is what the live provider uses), issuer, audience, at most 5 minutes of life, not expired | RFC 9068 | 401 |
 | the proof is signed by the key the token names (`cnf.jkt`), for this method and address, this token (`ath`), fresh (60 s), used once | RFC 9449, RFC 7638 | 401 |
 | the token carries the required scope | RFC 9068 | 403 |
 | the client may call (`ALLOWED_CLIENT_IDS`, when set) | | 403 |

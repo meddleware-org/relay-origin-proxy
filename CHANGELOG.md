@@ -4,6 +4,10 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 
 ## [Unreleased]
 
+## [0.0.3] - 2026-12-03
+
+- Fix: access tokens signed with RS256 are accepted. The verifier had narrowed the algorithms to ES256 and EdDSA, but the live provider signs access tokens with RS256 (RFC 9068's default), so every token would have been refused. It now uses the identity contract's list (ES256, EdDSA, RS256 of at least 2048 bits); the key set still ties each key to its own algorithm, and new tests cover an RS256 token and three confusion cases. Found by probing the live provider's first real token for the `relay-worker` client.
+
 ## [0.0.2] - 2026-11-28
 
 - First published release (`v0.0.1` was tagged, but its release stopped at the lint step and nothing was published under it). Two lint findings fixed (a De Morgan form in the URL check, a redundant type in `provider.go`); no behaviour changed.

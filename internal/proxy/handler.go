@@ -88,12 +88,14 @@ func (h *Handler) check(r *http.Request) (int, string) {
 	if !ok || !strings.EqualFold(scheme, "DPoP") || token == "" || strings.ContainsAny(token, " \t") {
 		return http.StatusUnauthorized, "scheme"
 	}
-	// The token: signature, type, algorithm, issuer, audience, lifetime (machine tokens live five minutes at most), time.
+	// The token: signature, type, algorithm (the contract's list), issuer, audience, lifetime (machine tokens live five minutes at most), time.
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 	claims, err := verifier.VerifyAccessToken(ctx, token, verifier.Options{
 		Issuer: h.cfg.Issuer, Audience: h.cfg.Audience, Keys: h.keys,
-		Algorithms: []verifier.Algorithm{verifier.ES256, verifier.EdDSA}, MaxLifetime: verifier.MachineLifetime, Now: h.now,
+		// No narrowing: the identity contract's list (ES256, EdDSA, RS256 of at least 2048 bits) is what the provider may sign with, and RS256 is its default (RFC 9068 §2.1).
+		// The key set pins each key to its own algorithm family, so a header cannot ask for another one (see the algorithm-confusion cases in the tests).
+		MaxLifetime: verifier.MachineLifetime, Now: h.now,
 	})
 	if err != nil {
 		// A provider that cannot be reached is the service being unavailable, not the caller being wrong.

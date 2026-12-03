@@ -1,14 +1,17 @@
 package proxy
 
 import (
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"io"
 	"log/slog"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -84,6 +87,8 @@ type env struct {
 	ts *httptest.Server
 	// idp is the signing key of the identity provider.
 	idp key
+	// rsa is the provider's second signing key, an RSA key (the live provider signs access tokens with RS256).
+	rsa *rsa.PrivateKey
 	// worker is the key the caller proves possession of.
 	worker key
 	// upstream records what the relay received.
@@ -109,7 +114,11 @@ type recorder struct {
 // newEnv starts the fake provider, the stand-in relay and the verifier.
 func newEnv(t *testing.T, mutate func(*config.Config)) *env {
 	t.Helper()
-	e := &env{idp: newKey(t, "idp-1"), worker: newKey(t, "worker"), upstream: &recorder{}, providerUp: &atomic.Bool{}, now: time.Unix(1_800_000_000, 0).UTC()}
+	rk, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &env{idp: newKey(t, "idp-1"), rsa: rk, worker: newKey(t, "worker"), upstream: &recorder{}, providerUp: &atomic.Bool{}, now: time.Unix(1_800_000_000, 0).UTC()}
 	e.providerUp.Store(true)
 	// The fake provider: a discovery document that meets the contract, and the key set.
 	var idpURL string
@@ -127,7 +136,7 @@ func newEnv(t *testing.T, mutate func(*config.Config)) *env {
 				"backchannel_logout_supported": true, "authorization_response_iss_parameter_supported": true,
 			})
 		case "/realms/x/certs":
-			_ = json.NewEncoder(w).Encode(map[string]any{"keys": []any{e.idp.jwk()}})
+			_ = json.NewEncoder(w).Encode(map[string]any{"keys": []any{e.idp.jwk(), e.rsaJWK()}})
 		default:
 			http.NotFound(w, r)
 		}
@@ -393,5 +402,66 @@ func TestUnreachableRelayIs502(t *testing.T) {
 	resp, _ := e.call(t, "GET", "/x", e.good(t, "GET", "/x"), "")
 	if resp.StatusCode != 502 {
 		t.Fatalf("%d", resp.StatusCode)
+	}
+}
+
+// rsaJWK is the provider's RSA public key as a JWK (kid `idp-rsa`).
+func (e *env) rsaJWK() map[string]string {
+	return map[string]string{"kty": "RSA", "kid": "idp-rsa", "alg": "RS256", "use": "sig", "n": b64(e.rsa.N.Bytes()), "e": b64(big.NewInt(int64(e.rsa.E)).Bytes())}
+}
+
+// rsaToken signs an access token with the provider's RSA key (RS256, header typ at+jwt) over the claims, like the live provider does.
+func (e *env) rsaToken(t *testing.T, edit func(map[string]any)) string {
+	t.Helper()
+	h, _ := json.Marshal(map[string]any{"alg": "RS256", "typ": "at+jwt", "kid": "idp-rsa"})
+	c, _ := json.Marshal(e.claims(edit))
+	in := b64(h) + "." + b64(c)
+	d := sha256.Sum256([]byte(in))
+	sig, err := rsa.SignPKCS1v15(rand.Reader, e.rsa, crypto.SHA256, d[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return in + "." + b64(sig)
+}
+
+// The live provider signs access tokens with RS256: such a token (and a proof for it) reaches the relay.
+func TestAnRS256TokenFromTheProviderIsAccepted(t *testing.T) {
+	e := newEnv(t, nil)
+	tok := e.rsaToken(t, nil)
+	resp, body := e.call(t, "GET", "/v1/status", map[string]string{"Authorization": "DPoP " + tok, "DPoP": e.proof(t, e.worker, "GET", audience+"/v1/status", tok, "")}, "")
+	if resp.StatusCode != 200 || body != "relay says hello" {
+		t.Fatalf("%d %q", resp.StatusCode, body)
+	}
+}
+
+// Algorithm confusion with RS256 is still refused: an RS256 header over a token made with the provider's EC key, an ES256 header over the RSA key's id, and an RS256 token
+// signed by an RSA key the provider does not publish.
+func TestRS256ConfusionIsRefused(t *testing.T) {
+	e := newEnv(t, nil)
+	stranger, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signStranger := func() string {
+		h, _ := json.Marshal(map[string]any{"alg": "RS256", "typ": "at+jwt", "kid": "idp-rsa"})
+		c, _ := json.Marshal(e.claims(nil))
+		in := b64(h) + "." + b64(c)
+		d := sha256.Sum256([]byte(in))
+		sig, _ := rsa.SignPKCS1v15(rand.Reader, stranger, crypto.SHA256, d[:])
+		return in + "." + b64(sig)
+	}
+	cases := map[string]string{
+		"RS256 header, EC key (kid of the EC key)": e.idp.sign(t, map[string]any{"alg": "RS256", "typ": "at+jwt", "kid": "idp-1"}, e.claims(nil)),
+		"ES256 header, RSA key id":                 e.idp.sign(t, map[string]any{"alg": "ES256", "typ": "at+jwt", "kid": "idp-rsa"}, e.claims(nil)),
+		"RS256 signed by an unpublished RSA key":   signStranger(),
+	}
+	for name, tok := range cases {
+		resp, _ := e.call(t, "GET", "/v1/status", map[string]string{"Authorization": "DPoP " + tok, "DPoP": e.proof(t, e.worker, "GET", audience+"/v1/status", tok, "")}, "")
+		if resp.StatusCode != 401 {
+			t.Errorf("%s: status %d, want 401", name, resp.StatusCode)
+		}
+	}
+	if e.upstream.calls.Load() != 0 {
+		t.Errorf("a confused token reached the relay")
 	}
 }
